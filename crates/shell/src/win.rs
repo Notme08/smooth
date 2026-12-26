@@ -32,6 +32,9 @@ pub enum Ev {
     Wheel(isize, i32, i32, i32),
     Key(u16),
     Char(char),
+    ImePreedit(String),
+    ImeCommit(String),
+    ImeEnd,
     Active(isize, bool),
     /// The shell hook: code and window.
     Shell(u32, isize),
@@ -158,6 +161,27 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 }
             }
             WM_SYSCOMMAND | WM_CLOSE => return LRESULT(0),
+            WM_IME_STARTCOMPOSITION => return LRESULT(0),
+            WM_IME_ENDCOMPOSITION => {
+                push(Ev::ImeEnd);
+                return LRESULT(0);
+            }
+            WM_IME_COMPOSITION => {
+                use windows::Win32::UI::Input::Ime::*;
+                let flags = l.0 as u32;
+                if flags & GCS_RESULTSTR.0 != 0 {
+                    if let Some(s) = ime_string(h, GCS_RESULTSTR) {
+                        if !s.is_empty() {
+                            push(Ev::ImeCommit(s));
+                        }
+                    }
+                }
+                if flags & GCS_COMPSTR.0 != 0 {
+                    let s = ime_string(h, GCS_COMPSTR).unwrap_or_default();
+                    push(Ev::ImePreedit(s));
+                }
+                return LRESULT(0);
+            }
             WM_CHAR => {
                 let u = w.0 as u16;
                 if (0xD800..0xDC00).contains(&u) {
@@ -331,6 +355,26 @@ pub fn focus(h: isize) {
 pub fn held(k: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(k.0 as i32) < 0 }
 }
+unsafe fn ime_string(h: HWND, flag: windows::Win32::UI::Input::Ime::IME_COMPOSITION_STRING) -> Option<String> {
+    use windows::Win32::UI::Input::Ime::*;
+    let c = ImmGetContext(h);
+    if c.is_invalid() {
+        return None;
+    }
+    let bytes = ImmGetCompositionStringW(c, flag, None, 0);
+    let out = if bytes > 0 {
+        let mut buf = vec![0u16; (bytes as usize) / 2];
+        let got = ImmGetCompositionStringW(c, flag, Some(buf.as_mut_ptr().cast()), bytes as u32);
+        (got >= 0).then(|| String::from_utf16_lossy(&buf[..(got as usize) / 2]))
+    } else if bytes == 0 {
+        Some(String::new())
+    } else {
+        None
+    };
+    let _ = ImmReleaseContext(h, c);
+    out
+}
+
 /// Tell the input method where the caret is, so its window opens next to it.
 pub fn caret(h: isize, x: i32, y: i32, height: i32) {
     use windows::Win32::UI::Input::Ime::*;

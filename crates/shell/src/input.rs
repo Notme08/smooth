@@ -75,6 +75,9 @@ impl App {
             Ev::Wheel(h, d, x, y) => self.wheel(h, d, x, y),
             Ev::Key(k) => self.key_down(k),
             Ev::Char(c) => self.typed(c),
+            Ev::ImePreedit(s) => self.ime_preedit(s),
+            Ev::ImeCommit(s) => self.ime_commit(s),
+            Ev::ImeEnd => self.ime_end(),
             _ => {}
         }
     }
@@ -646,6 +649,7 @@ impl App {
             return;
         }
         self.commit_field();
+        self.st.preedit.clear();
         self.st.field = f;
         if let Some(f) = f {
             self.st.drafts.entry(f).or_default();
@@ -709,11 +713,50 @@ impl App {
         self.dirty |= topic::EDIT;
         self.edited(f);
     }
+    fn ime_preedit(&mut self, s: String) {
+        if self.shown.menu.is_some() {
+            return;
+        }
+        if self.st.field.is_none() && !s.is_empty() {
+            self.set_field(self.home_field());
+        }
+        let Some(f) = self.st.field else { return };
+        self.show_focus(None);
+        self.st.preedit = s;
+        self.dirty |= topic::EDIT;
+        if f == Field::Search {
+            self.edited(f);
+        }
+    }
+    fn ime_commit(&mut self, s: String) {
+        if self.shown.menu.is_some() {
+            return;
+        }
+        if self.st.field.is_none() {
+            self.set_field(self.home_field());
+        }
+        let Some(f) = self.st.field else { return };
+        self.show_focus(None);
+        self.st.preedit.clear();
+        self.st.drafts.entry(f).or_default().insert(&s);
+        self.dirty |= topic::EDIT;
+        self.edited(f);
+    }
+    fn ime_end(&mut self) {
+        if !self.st.preedit.is_empty() {
+            self.st.preedit.clear();
+            self.dirty |= topic::EDIT;
+            if let Some(f) = self.st.field.filter(|&f| f == Field::Search) {
+                self.edited(f);
+            }
+        }
+    }
     /// The text of a field is different now.
     pub fn edited(&mut self, f: Field) {
         match f {
             Field::Search => {
-                (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
+                let q = self.st.draft_with_preedit(f);
+                (self.st.results, self.st.selected) = (crate::search::results(&self.st, &q), 0);
                 self.later(Tick::Files, 120);
                 self.dirty |= topic::SEARCH;
             }

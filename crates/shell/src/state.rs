@@ -407,6 +407,8 @@ pub struct State {
     pub month: bool,
     pub drafts: BTreeMap<Field, TextBox>,
     pub field: Option<Field>,
+    /// Live IME composition text (Vietnamese Telex/VNI, CJK, etc.) drawn inline.
+    pub preedit: String,
     pub results: Vec<Hit>,
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
@@ -490,6 +492,7 @@ impl State {
             month: false,
             drafts: Default::default(),
             field: None,
+            preedit: String::new(),
             results: vec![],
             clips: vec![],
             sort: Sort::All,
@@ -519,6 +522,17 @@ impl State {
     }
     pub fn draft(&self, f: Field) -> &str {
         self.drafts.get(&f).map_or("", |t| t.text.as_str())
+    }
+    /// Text of a field including any active inline IME composition string.
+    pub fn draft_with_preedit(&self, f: Field) -> String {
+        let Some(t) = self.drafts.get(&f) else {
+            return if self.field == Some(f) { self.preedit.clone() } else { String::new() };
+        };
+        if self.field == Some(f) && !self.preedit.is_empty() {
+            format!("{}{}{}", t.before(t.caret), self.preedit, &t.text[t.caret..])
+        } else {
+            t.text.clone()
+        }
     }
     /// Which of the listed clips to begin with: the one copied last. Those kept for good stand above
     /// it. In a search the best is always the first.
