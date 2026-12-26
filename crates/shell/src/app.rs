@@ -66,6 +66,7 @@ pub enum Tick {
     Files,
     Towns,
     Rescan,
+    Devices,
     Weather,
     Calendars,
     Github,
@@ -324,7 +325,7 @@ impl App {
         a.wallpaper();
         a.power();
         let now = Instant::now();
-        for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
+        for t in [Tick::Minute, Tick::Devices, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
             a.at(t, now);
         }
         a.arrived();
@@ -606,6 +607,12 @@ impl App {
                     self.after(Tick::Rescan, 10_000);
                 }
             }
+            Tick::Devices => {
+                if self.st.net.bluetooth != Some(false) {
+                    let _ = self.to.net.send(net::Cmd::Bluetooth);
+                }
+                self.after(Tick::Devices, 30_000);
+            }
             Tick::Weather => {
                 if let Some(t) = &self.st.cfg.weather.town {
                     jobs::weather(&self.link, t);
@@ -712,6 +719,7 @@ impl App {
                     self.later(t, 8000);
                 }
                 let _ = self.to.net.send(net::Cmd::Refresh);
+                self.later(Tick::Devices, 2000);
             }
             Ev::Visible(on) => {
                 self.screen_time();
@@ -1555,12 +1563,16 @@ impl App {
                     }
                     Quick::Main => {
                         let _ = self.to.net.send(net::Cmd::Refresh);
+                self.later(Tick::Devices, 2000);
                     }
                     _ => {}
                 }
             }
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
+            What::Widget(Island::Devices) => {
+                let _ = self.to.net.send(net::Cmd::Bluetooth);
+            }
             What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
             What::Widget(Island::ScreenTime) => {
                 self.st.screen_day = 0;
