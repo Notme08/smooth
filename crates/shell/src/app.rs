@@ -66,6 +66,7 @@ pub enum Tick {
     Files,
     Towns,
     Rescan,
+    Devices,
     Weather,
     Calendars,
     Github,
@@ -351,7 +352,7 @@ impl App {
         a.wallpaper();
         a.power();
         let now = Instant::now();
-        for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
+        for t in [Tick::Minute, Tick::Devices, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
             a.at(t, now);
         }
         a.arrived();
@@ -653,6 +654,12 @@ impl App {
                 let _ = self.to.net.send(cmd);
                 self.after(Tick::Rescan, 10_000);
             }
+            Tick::Devices => {
+                if self.st.net.bluetooth != Some(false) {
+                    let _ = self.to.net.send(net::Cmd::Devices);
+                }
+                self.after(Tick::Devices, 30_000);
+            }
             Tick::Weather => {
                 if let Some(t) = &self.st.cfg.weather.town {
                     jobs::weather(&self.link, t);
@@ -776,6 +783,7 @@ impl App {
                 for t in [Tick::Weather, Tick::Calendars, Tick::Github] {
                     self.later(t, 8000);
                 }
+                self.later(Tick::Devices, 2000);
                 let _ = self.to.net.send(net::Cmd::Refresh);
                 self.power();
                 self.refresh_power();
@@ -1725,6 +1733,9 @@ impl App {
             }
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
+            What::Widget(Island::Devices) => {
+                let _ = self.to.net.send(net::Cmd::Devices);
+            }
             What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
             What::Widget(Island::ScreenTime) => {
                 self.st.screen_day = 0;

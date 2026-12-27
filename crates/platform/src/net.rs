@@ -22,11 +22,23 @@ pub struct Wifi {
     /// What Windows calls it; not always the name of the network.
     pub profile: String,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DeviceKind {
+    #[default]
+    Unknown,
+    Keyboard,
+    Mouse,
+    Headphones,
+    Speaker,
+    Gamepad,
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Bluetooth {
     pub name: String,
     pub connected: bool,
     pub battery: Option<u8>,
+    pub kind: DeviceKind,
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Net {
@@ -286,45 +298,98 @@ fn profile_for(ssid: &str, password: &str, auth: DOT11_AUTH_ALGORITHM, cipher: D
 
 fn paired() -> Vec<Bluetooth> {
     const CONNECTED: &HSTRING = h!("System.Devices.Aep.IsConnected");
+    const CONTAINER: &HSTRING = h!("System.Devices.ContainerId");
     const BATTERY: &HSTRING = h!("{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2");
-    let ask = |selector: Result<HSTRING>| -> Result<Vec<Bluetooth>> {
-        let props: windows_collections::IIterable<HSTRING> = vec![CONNECTED.clone()].into();
+    const CLASS_GUID: &HSTRING = h!("System.Devices.ClassGuid");
+    const KB_CLASS: GUID = GUID::from_u128(0x4d36e96b_e325_11ce_bfc1_08002be10318);
+    const MOUSE_CLASS: GUID = GUID::from_u128(0x4d36e96f_e325_11ce_bfc1_08002be10318);
+    const MEDIA_CLASS: GUID = GUID::from_u128(0x4d36e96c_e325_11ce_bfc1_08002be10318);
+
+    let prop_guid = |d: &DeviceInformation, key: &HSTRING| -> Option<GUID> {
+        d.Properties().ok()?.Lookup(key).ok()?.cast::<windows::Foundation::IReference<GUID>>().ok()?.Value().ok()
+    };
+
+    let ask = |selector: Result<HSTRING>| -> Result<Vec<(Bluetooth, Option<GUID>)>> {
+        let props: windows_collections::IIterable<HSTRING> = vec![CONNECTED.clone(), CONTAINER.clone()].into();
         let all = DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(&selector?, &props)?.join()?;
         Ok(all
             .into_iter()
             .filter_map(|d| {
                 let on = d.Properties().ok()?.Lookup(CONNECTED).ok().and_then(|v| v.cast::<windows::Foundation::IReference<bool>>().ok()?.Value().ok()).unwrap_or(false);
-                Some(Bluetooth { name: d.Name().ok()?.to_string(), connected: on, battery: None })
+                let cid = prop_guid(&d, CONTAINER);
+                Some((Bluetooth { name: d.Name().ok()?.to_string(), connected: on, battery: None, kind: DeviceKind::Unknown }, cid))
             })
             .collect())
     };
-    let mut out = ask(BluetoothDevice::GetDeviceSelectorFromPairingState(true)).unwrap_or_default();
-    for d in ask(BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)).unwrap_or_default() {
-        match out.iter_mut().find(|o| o.name == d.name) {
-            Some(o) => o.connected |= d.connected,
-            None => out.push(d),
+    let mut rows = ask(BluetoothDevice::GetDeviceSelectorFromPairingState(true)).unwrap_or_default();
+    for (d, cid) in ask(BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)).unwrap_or_default() {
+        match rows.iter_mut().find(|(o, _)| o.name == d.name) {
+            Some((o, ocid)) => {
+                o.connected |= d.connected;
+                if ocid.is_none() {
+                    *ocid = cid;
+                }
+            }
+            None => rows.push((d, cid)),
         }
     }
-    // Battery levels hang on a driver-level device with a similar name.
-    if out.iter().any(|d| d.connected) {
-        let levels = || -> Result<Vec<(String, u8)>> {
-            let props: windows_collections::IIterable<HSTRING> = vec![BATTERY.clone()].into();
+    // Battery levels and PnP device classes hang on child/driver nodes sharing the same ContainerId.
+    if rows.iter().any(|(d, _)| d.connected) {
+        let levels = || -> Result<Vec<(String, Option<GUID>, u8)>> {
+            let props: windows_collections::IIterable<HSTRING> = vec![BATTERY.clone(), CONTAINER.clone()].into();
             let all = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(h!("System.Devices.DeviceInstanceId:~<\"BTH\""), &props, DeviceInformationKind::Device)?.join()?;
             Ok(all
                 .into_iter()
                 .filter_map(|d| {
                     let v = d.Properties().ok()?.Lookup(BATTERY).ok()?.cast::<windows::Foundation::IReference<u8>>().ok()?.Value().ok()?;
-                    Some((d.Name().ok()?.to_string(), v))
+                    let cid = prop_guid(&d, CONTAINER);
+                    Some((d.Name().ok()?.to_string(), cid, v))
                 })
                 .collect())
         };
-        for (name, v) in levels().unwrap_or_default() {
-            if let Some(d) = out.iter_mut().find(|d| d.connected && name.starts_with(&d.name)) {
-                d.battery = Some(v.min(100));
+        for (name, cid, v) in levels().unwrap_or_default() {
+            let idx = cid
+                .and_then(|c| rows.iter().position(|(d, dcid)| d.connected && *dcid == Some(c)))
+                .or_else(|| rows.iter().position(|(d, _)| d.connected && !d.name.is_empty() && (name.starts_with(&d.name) || name.contains(&d.name))));
+            if let Some(i) = idx {
+                rows[i].0.battery = Some(v.min(100));
+            }
+        }
+        let kinds = || -> Result<Vec<(GUID, DeviceKind)>> {
+            let props: windows_collections::IIterable<HSTRING> = vec![CONTAINER.clone(), CLASS_GUID.clone()].into();
+            let all = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
+                h!("System.Devices.ClassGuid:=\"{4D36E96B-E325-11CE-BFC1-08002BE10318}\" OR System.Devices.ClassGuid:=\"{4D36E96F-E325-11CE-BFC1-08002BE10318}\" OR System.Devices.ClassGuid:=\"{4D36E96C-E325-11CE-BFC1-08002BE10318}\""),
+                &props,
+                DeviceInformationKind::Device,
+            )?
+            .join()?;
+            Ok(all
+                .into_iter()
+                .filter_map(|d| {
+                    let cid = prop_guid(&d, CONTAINER)?;
+                    let cls = prop_guid(&d, CLASS_GUID)?;
+                    let k = if cls == KB_CLASS {
+                        DeviceKind::Keyboard
+                    } else if cls == MOUSE_CLASS {
+                        DeviceKind::Mouse
+                    } else if cls == MEDIA_CLASS {
+                        DeviceKind::Headphones
+                    } else {
+                        return None;
+                    };
+                    Some((cid, k))
+                })
+                .collect())
+        };
+        for (cid, k) in kinds().unwrap_or_default() {
+            if let Some((d, _)) = rows.iter_mut().find(|(d, dcid)| d.connected && *dcid == Some(cid)) {
+                if d.kind == DeviceKind::Unknown || matches!(k, DeviceKind::Keyboard | DeviceKind::Mouse) {
+                    d.kind = k;
+                }
             }
         }
     }
-    out.retain(|d| !d.name.is_empty());
+    let mut out: Vec<Bluetooth> = rows.into_iter().map(|(d, _)| d).filter(|d| !d.name.is_empty()).collect();
     out.sort_by_key(|d| (!d.connected, d.name.to_lowercase()));
     out
 }
@@ -411,7 +476,7 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                 }
             }
             net.scanning = pending.is_some();
-            if devices {
+            if devices || last.is_none() || net.bluetooth != Some(true) {
                 net.devices = if net.bluetooth == Some(true) { paired() } else { vec![] };
             }
             if last.as_ref() != Some(&net) {

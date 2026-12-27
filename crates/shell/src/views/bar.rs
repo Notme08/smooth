@@ -78,6 +78,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
         // Without words on it, it says them when pointed at.
         s.tip = match i {
             Island::Ai if st.cfg.ai.detail == Detail::Rings => Some(s.detail.clone()),
+            Island::Devices if !s.detail.is_empty() => Some(s.detail.clone()),
             Island::ShowDesktop => Some(s.label.clone()),
             _ => None,
         };
@@ -102,6 +103,15 @@ fn detail(st: &State, i: Island) -> String {
             what + &all.join(", ")
         }
         Island::ScreenTime => span(st.screen.total(Date::of(st.now))),
+        Island::Devices => st
+            .net
+            .devices
+            .iter()
+            .filter(|d| d.connected && d.battery.is_some())
+            .take(3)
+            .map(|d| format!("{}: {}", d.name, smooth_core::i18n::percent(d.battery.unwrap_or(0))))
+            .collect::<Vec<_>>()
+            .join(", "),
         _ => String::new(),
     }
 }
@@ -139,6 +149,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
+        Island::Devices => w("Device batteries"),
         Island::ShowDesktop => Some((super::settings::island_name(i).into(), Act::ShowDesktop)),
         Island::Status | Island::Apps | Island::Tray => None,
     }
@@ -235,27 +246,88 @@ pub fn battery_glyph(b: &smooth_platform::power::Battery) -> char {
     }
 }
 
+pub fn device_kind(d: &smooth_platform::net::Bluetooth) -> smooth_platform::net::DeviceKind {
+    use smooth_platform::net::DeviceKind;
+    if d.kind != DeviceKind::Unknown {
+        return d.kind;
+    }
+    let n = d.name.to_lowercase();
+    if ["mouse", "mx master", "mx anywhere", "deathadder", "viper", "basilisk", "g pro", "g305", "g502", "superlight", "trackpad", "trackball", "rapoo", "vgn", "atk"]
+        .iter()
+        .any(|k| n.contains(k))
+    {
+        DeviceKind::Mouse
+    } else if ["keyboard", "keychron", "mx keys", "k380", "k580", "hhkb", "nuphy", "anne pro", "magic keyboard", "m87", "aula", "akko", "monsgeek", "feker"]
+        .iter()
+        .any(|k| n.contains(k))
+    {
+        DeviceKind::Keyboard
+    } else if ["controller", "dualsense", "dualshock", "xbox", "gamepad", "joy-con", "pro controller", "8bitdo"]
+        .iter()
+        .any(|k| n.contains(k))
+    {
+        DeviceKind::Gamepad
+    } else if ["speaker", "jbl", "marshall", "soundlink", "homepod", "boombox", "megaboom"]
+        .iter()
+        .any(|k| n.contains(k))
+    {
+        DeviceKind::Speaker
+    } else if [
+        "headphone", "headset", "airpods", "buds", "earbud", "beats", "wh-", "wf-", "arctis", "cloud", "barracuda", "qc", "quietcomfort", "momentum", "sony", "audio",
+        "soundcore", "jadeaudio", "liberty",
+    ]
+    .iter()
+    .any(|k| n.contains(k))
+    {
+        DeviceKind::Headphones
+    } else {
+        DeviceKind::Unknown
+    }
+}
+
+pub fn device_glyph(d: &smooth_platform::net::Bluetooth) -> char {
+    use smooth_platform::net::DeviceKind;
+    match device_kind(d) {
+        DeviceKind::Mouse => g::MOUSE,
+        DeviceKind::Keyboard => g::KEYBOARD,
+        DeviceKind::Gamepad => g::GAMEPAD,
+        DeviceKind::Speaker => g::SPEAKER,
+        DeviceKind::Headphones => g::HEADPHONES,
+        DeviceKind::Unknown => g::BLUETOOTH,
+    }
+}
+
 fn pinned_tray(st: &State) -> impl Iterator<Item = usize> + '_ {
     st.cfg.bar.tray_pins.iter().filter_map(|key| st.tray.iter().position(|t| t.available() && t.pin_key == *key))
 }
 
 fn tray(f: &mut Flow, st: &State, ctx: Ctx) {
     let pins: Vec<_> = pinned_tray(st).collect();
-    if pins.is_empty() {
+    let total = st.tray.iter().filter(|t| t.available()).count();
+    if pins.is_empty() && total == 0 {
         return;
     }
-    let slots = ((ctx.w * 0.18 / 32.0) as usize).max(2);
-    let visible = if pins.len() > slots { slots - 1 } else { pins.len() };
+    let has_more = total > pins.len();
+    let max_slots = ((ctx.w * 0.18 / 32.0) as usize).max(2);
+    let visible = if has_more || pins.len() > max_slots {
+        pins.len().min(max_slots.saturating_sub(1))
+    } else {
+        pins.len()
+    };
+    let show_chevron = total > visible;
     f.gap(5.0);
+    if show_chevron {
+        let chevron = if st.cfg.bar.edge == smooth_core::config::Edge::Top { g::DOWN } else { g::UP };
+        f.add(28.0, |ui, r| {
+            let q = r.center(28.0, 32.0);
+            ui.p.icon(chevron, q, 11.0, ui.c.dim);
+            let s = ui.spot(q, tr("Tray icons"), 11.0, Act::Toggle(What::Widget(Island::Tray)));
+            s.alt = Act::Open(What::Menu(Menu::Bar));
+            s.tip = Some(tr("Tray icons").into());
+        });
+    }
     for &i in &pins[..visible] {
         f.add(32.0, |ui, r| super::quick::tray_icon(ui, i, r.center(32.0, 32.0)));
-    }
-    if visible < pins.len() {
-        f.add(36.0, |ui, r| {
-            let q = r.center(36.0, 32.0);
-            ui.center(&format!("+{}", pins.len() - visible), q, 12.0, 600, ui.c.dim);
-            ui.spot(q, tr("In the background"), 11.0, Act::Open(What::Quick(Quick::Main)));
-        });
     }
     f.gap(5.0);
 }
@@ -439,6 +511,25 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             });
             f.gap(5.0);
             return;
+        }
+        Island::Devices => {
+            let devs: Vec<_> = st.net.devices.iter().filter(|d| d.connected && d.battery.is_some()).take(3).collect();
+            if devs.is_empty() {
+                f.icon(g::BLUETOOTH, 14.0, c.dim);
+                f.gap(6.0);
+                f.text("—", 13.0, 400, c.dim);
+            } else {
+                for (idx, d) in devs.iter().enumerate() {
+                    if idx > 0 {
+                        f.gap(10.0);
+                    }
+                    let pct = d.battery.unwrap_or(0);
+                    let col = if pct <= 15 { c.bad } else { c.text };
+                    f.icon(device_glyph(d), 14.0, col);
+                    f.gap(4.0);
+                    f.sized(&smooth_core::i18n::percent(pct), "88%", 13.0, 600, if pct <= 15 { c.bad } else { c.text });
+                }
+            }
         }
         _ => {}
     }

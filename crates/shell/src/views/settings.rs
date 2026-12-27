@@ -191,6 +191,7 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Github => "GitHub",
         Island::ScreenTime => tr("Screen time"),
         Island::Wallpaper => tr("Wallpaper"),
+        Island::Devices => tr("Device batteries"),
         Island::ShowDesktop => tr("Show desktop"),
     }
 }
@@ -261,7 +262,11 @@ fn rows(l: &mut List, p: Page) {
             }
             l.section(tr("Islands"));
             l.note(tr("Drag islands along the bar to arrange them."));
-            l.button(tr("Tray icons"), "", tr("Choose"), Act::Open(What::Quick(Quick::Tray)));
+            let tray_on = cfg.bar.order.contains(&Island::Tray);
+            l.switch(tr("Tray icons"), "", tray_on, Act::Set(Rc::new(move |c| if tray_on { c.bar.order.retain(|x| *x != Island::Tray) } else { c.bar.order.push(Island::Tray) })));
+            if tray_on {
+                l.button(tr("Pin icons"), "", tr("Choose"), Act::Open(What::Quick(Quick::Tray)));
+            }
             for i in Island::ALL.iter().copied().filter(|i| !i.fixed() && *i != Island::Tray) {
                 let on = cfg.bar.order.contains(&i);
                 l.switch(island_name(i), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != i) } else { c.bar.order.push(i) })));

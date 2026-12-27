@@ -34,6 +34,17 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             Island::Github => (400.0, 260.0),
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
+            Island::Devices => {
+                let n = st.net.devices.iter().filter(|d| d.connected).count();
+                let h = if n == 0 { 190.0 } else { PAD * 2.0 + 36.0 + n as f32 * 64.0 + 44.0 };
+                (340.0, h.min(max))
+            }
+            Island::Tray => {
+                let n = st.tray.iter().filter(|t| t.available()).count();
+                let rows = n.max(1).div_ceil(5) as f32;
+                let h = PAD * 2.0 + 30.0 + rows * 42.0 + 44.0;
+                (252.0, h.min(max))
+            }
             Island::Apps => {
                 let n = st.tasks_on(ctx.monitor).len().saturating_sub(ctx.apps).max(1);
                 (n.min(5) as f32 * 84.0 + 24.0, (n.div_ceil(5) as f32 * 86.0 + 24.0).min(max))
@@ -141,6 +152,8 @@ pub fn draw(ui: &mut Ui, w: &What) {
             ui.button(foot, None, tr("Personalisation"), Kind::Normal, Act::Url("ms-settings:personalization-background".into()));
             ui.out.body = Some((a, st.wallpapers.len().div_ceil(3) as f32 * 88.0));
         }
+        Island::Devices => devices(ui, a),
+        Island::Tray => tray_popup(ui, a),
         Island::Apps => {
             let tasks = st.tasks_on(ui.ctx.monitor);
             let rest = &tasks[ui.ctx.apps.min(tasks.len())..];
@@ -512,6 +525,71 @@ fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool, player: Option<&Player>)
             }
         }
         ui.picture(&IconRef::App(id.clone()), shot.center(40.0, 40.0));
+    }
+}
+
+fn devices(ui: &mut Ui, mut a: Rect) {
+    use smooth_platform::net::DeviceKind;
+    let (st, c) = (ui.st, ui.c);
+    let list: Vec<_> = st.net.devices.iter().filter(|d| d.connected).collect();
+    title(ui, &mut a, tr("Device batteries"), &if list.is_empty() { String::new() } else { list.len().to_string() });
+    let foot = a.cut_bottom(34.0);
+    a.cut_bottom(10.0);
+    ui.button(foot, Some(g::BLUETOOTH), "Bluetooth", Kind::Normal, Act::Open(What::Quick(Quick::Bluetooth)));
+    if list.is_empty() {
+        ui.empty(a, g::BLUETOOTH, tr("No connected devices"), "");
+        return;
+    }
+    for d in list {
+        let r = a.cut_top(64.0).inset(0.0, 3.0);
+        ui.card(r);
+        let mut q = r.inset(12.0, 9.0);
+        ui.p.icon(super::bar::device_glyph(d), q.cut_left(26.0), 17.0, c.accent);
+        q.cut_left(10.0);
+        let kind_label = match super::bar::device_kind(d) {
+            DeviceKind::Keyboard => tr("Keyboard"),
+            DeviceKind::Mouse => tr("Mouse"),
+            DeviceKind::Headphones => tr("Headphones"),
+            DeviceKind::Speaker => tr("Speaker"),
+            DeviceKind::Gamepad => tr("Controller"),
+            DeviceKind::Unknown => "Bluetooth",
+        };
+        let mut top = q.cut_top(20.0);
+        if let Some(pct) = d.battery {
+            let col = if pct <= 15 { c.bad } else { c.text };
+            ui.right(&smooth_core::i18n::percent(pct), top.cut_right(44.0), 13.0, 600, col);
+        }
+        ui.text(&d.name, top, 13.0, 600, c.text);
+        if let Some(pct) = d.battery {
+            let sub = q.cut_top(14.0);
+            ui.text(kind_label, sub, 11.0, 400, c.dim);
+            let b = rect(q.x, q.bottom() - 5.0, q.w, 5.0);
+            let v = pct as f32 / 100.0;
+            let bar_col = if pct <= 15 { c.bad } else { c.good };
+            ui.p.fill(b, 2.5, c.track);
+            ui.p.fill(rect(b.x, b.y, (b.w * v).max(5.0), b.h), 2.5, bar_col);
+        } else {
+            ui.text(kind_label, q, 11.5, 400, c.dim);
+        }
+    }
+}
+
+fn tray_popup(ui: &mut Ui, mut a: Rect) {
+    let st = ui.st;
+    let icons: Vec<usize> = st.tray.iter().enumerate().filter(|(_, t)| t.available()).map(|(i, _)| i).collect();
+    title(ui, &mut a, tr("Tray icons"), &if icons.is_empty() { String::new() } else { icons.len().to_string() });
+    let foot = a.cut_bottom(34.0);
+    a.cut_bottom(10.0);
+    ui.button(foot, Some(g::PIN), tr("Pin icons"), Kind::Normal, Act::Open(What::Quick(Quick::Tray)));
+    if icons.is_empty() {
+        ui.empty(a, g::APPS, tr("No tray icons"), "");
+        return;
+    }
+    for chunk in icons.chunks(5) {
+        let row = a.cut_top(42.0).columns(5, 4.0);
+        for (&i, r) in chunk.iter().zip(row) {
+            super::quick::tray_icon(ui, i, r.center(38.0, 38.0));
+        }
     }
 }
 

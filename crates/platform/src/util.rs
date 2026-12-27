@@ -358,20 +358,50 @@ pub mod session {
             r
         }
     }
+    fn run_shutdown(args: &[&str]) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("shutdown.exe").args(args).creation_flags(CREATE_NO_WINDOW).spawn();
+    }
     pub fn sleep() {
         let _ = allow();
-        std::thread::spawn(|| unsafe { SetSuspendState(false, false, false) });
+        std::thread::spawn(|| unsafe {
+            if !SetSuspendState(false, false, false) && !SetSuspendState(false, true, false) {
+                // On Modern Standby (S0ix) laptops where legacy S1-S3 are disabled,
+                // SetSuspendState fails; locking and powering off the display enters S0 sleep.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let _ = LockWorkStation();
+                let mut res = 0usize;
+                let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageTimeoutW(
+                    windows::Win32::UI::WindowsAndMessaging::HWND_BROADCAST,
+                    windows::Win32::UI::WindowsAndMessaging::WM_SYSCOMMAND,
+                    WPARAM(windows::Win32::UI::WindowsAndMessaging::SC_MONITORPOWER as usize),
+                    LPARAM(2),
+                    windows::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG,
+                    1000,
+                    Some(&mut res),
+                );
+            }
+        });
     }
     pub fn restart() {
         let _ = allow();
         unsafe {
-            let _ = ExitWindowsEx(EWX_REBOOT | EWX_RESTARTAPPS, SHTDN_REASON_FLAG_PLANNED);
+            if ExitWindowsEx(EWX_REBOOT | EWX_RESTARTAPPS, SHTDN_REASON_FLAG_PLANNED).is_err()
+                && ExitWindowsEx(EWX_REBOOT, SHTDN_REASON_FLAG_PLANNED).is_err()
+            {
+                run_shutdown(&["/r", "/t", "0"]);
+            }
         }
     }
     pub fn shut_down() {
         let _ = allow();
         unsafe {
-            let _ = ExitWindowsEx(EWX_POWEROFF | EWX_HYBRID_SHUTDOWN, SHTDN_REASON_FLAG_PLANNED);
+            if ExitWindowsEx(EWX_POWEROFF | EWX_HYBRID_SHUTDOWN, SHTDN_REASON_FLAG_PLANNED).is_err()
+                && ExitWindowsEx(EWX_POWEROFF, SHTDN_REASON_FLAG_PLANNED).is_err()
+            {
+                run_shutdown(&["/s", "/t", "0"]);
+            }
         }
     }
 }
