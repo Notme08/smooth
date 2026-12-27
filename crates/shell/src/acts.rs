@@ -30,6 +30,9 @@ impl App {
         self.close(false);
         if !taskbar::toggle_desktop() {
             self.say(tr("Show desktop"), tr("That did not work"));
+        } else {
+            self.raise_bar();
+            self.later(Tick::Raise, 150);
         }
     }
     pub fn act(&mut self, a: Act, at: At) {
@@ -129,6 +132,11 @@ impl App {
                 wins::activate(h);
             }
             Act::ShowDesktop => self.show_desktop(),
+            Act::NextKeyboard => {
+                let target = if self.before != 0 { self.before } else { self.st.active };
+                util::next_keyboard_lang(target);
+                self.after(Tick::Look, 120);
+            }
             Act::CloseWindow(h) => {
                 wins::close(h);
                 self.st.wins.retain(|x| x.hwnd != h);

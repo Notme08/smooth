@@ -16,6 +16,7 @@ macro_rules! choice {
 }
 
 choice!(Edge { Bottom, Top });
+choice!(AlignBar { Center, Left, Right });
 choice!(
     /// Which open apps the bar of a screen shows, when there is one on every screen. `MainAndOwn`: all of them on the
     /// main one, elsewhere those with a window there. `Own`: on each those with a window there; pins stay on the main one.
@@ -186,6 +187,10 @@ pub struct Look {
 #[serde(default)]
 pub struct Bar {
     pub edge: Edge,
+    pub align: AlignBar,
+    pub pin_status_right: bool,
+    pub lock_layout: bool,
+    pub show_kbd_lang: bool,
     pub order: Vec<Island>,
     pub all_screens: bool,
     /// Only with a bar on every screen.
@@ -342,6 +347,10 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
+            align: AlignBar::Center,
+            pin_status_right: false,
+            lock_layout: false,
+            show_kbd_lang: true,
             order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
             all_screens: true,
             apps_on: AppsOn::Everywhere,

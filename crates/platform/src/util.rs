@@ -327,6 +327,44 @@ pub fn user_name() -> String {
     std::env::var("USERNAME").unwrap_or_default()
 }
 
+/// Active keyboard layout's 3-letter ISO language code (e.g. `ENG`, `VIE`), if available.
+pub fn keyboard_lang(target: isize) -> Option<String> {
+    use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME2};
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let h = if target != 0 { hwnd(target) } else { GetForegroundWindow() };
+        let tid = if !h.0.is_null() { GetWindowThreadProcessId(h, None) } else { 0 };
+        let hkl = GetKeyboardLayout(tid);
+        let lang_id = (hkl.0 as usize & 0xFFFF) as u32;
+        if lang_id == 0 {
+            return None;
+        }
+        let mut buf = [0u16; 16];
+        let n = GetLocaleInfoW(lang_id, LOCALE_SISO639LANGNAME2, Some(&mut buf));
+        if n <= 1 {
+            return None;
+        }
+        let s = String::from_utf16_lossy(&buf[..(n as usize - 1)]).to_uppercase();
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+/// Cycle the active keyboard layout to the next installed input language.
+pub fn next_keyboard_lang(target: isize) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{ActivateKeyboardLayout, HKL, KLF_SETFORPROCESS};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW, WM_INPUTLANGCHANGEREQUEST};
+    const INPUTLANGCHANGE_FORWARD: usize = 0x0002;
+    const HKL_NEXT: isize = 1;
+    unsafe {
+        let h = if target != 0 { hwnd(target) } else { GetForegroundWindow() };
+        if !h.0.is_null() {
+            let _ = PostMessageW(Some(h), WM_INPUTLANGCHANGEREQUEST, WPARAM(INPUTLANGCHANGE_FORWARD), LPARAM(0));
+        }
+        let _ = ActivateKeyboardLayout(HKL(HKL_NEXT as _), KLF_SETFORPROCESS);
+    }
+}
+
 pub mod session {
     //! Lock, sleep, sign out, restart, shut down.
     use windows::core::*;

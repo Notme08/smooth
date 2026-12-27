@@ -84,6 +84,8 @@ pub enum Tick {
     TrayClick,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
+    /// Re-assert topmost z-order after Explorer raises the desktop (Show Desktop).
+    Raise,
 }
 
 struct TrayMenu {
@@ -609,6 +611,7 @@ impl App {
             Tick::Haul => self.haul(),
             Tick::Look => {
                 self.look_around();
+                self.refresh_kbd_lang();
                 self.after(Tick::Look, 2000);
             }
             Tick::Cover => taskbar::cover_again(),
@@ -721,6 +724,26 @@ impl App {
                 }
             }
             Tick::TrayMenu => self.tray_foreground(true),
+            Tick::Raise => self.raise_bar(),
+        }
+    }
+
+    pub fn raise_bar(&self) {
+        for s in &self.screens {
+            win::visible(s.show, true);
+            win::raise(s.show);
+            win::raise(s.input);
+        }
+    }
+    fn refresh_kbd_lang(&mut self) {
+        if !self.st.cfg.bar.show_kbd_lang {
+            return;
+        }
+        let target = if self.st.active != 0 { self.st.active } else { 0 };
+        let lang = util::keyboard_lang(target).unwrap_or_default();
+        if lang != self.st.kbd_lang {
+            self.st.kbd_lang = lang;
+            self.dirty |= topic::CLOCK;
         }
     }
 

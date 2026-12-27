@@ -172,6 +172,7 @@ pub enum Act {
     EndProcess(u32),
     Window(isize),
     ShowDesktop,
+    NextKeyboard,
     CloseWindow(isize),
     Media(os::media::Cmd),
     Timer(i64),
@@ -354,6 +355,7 @@ pub struct State {
     /// Local time in seconds.
     pub now: i64,
     pub user: String,
+    pub kbd_lang: String,
 
     pub apps: Vec<os::apps::App>,
     pub wins: Vec<os::wins::Win>,
@@ -447,6 +449,7 @@ impl State {
             accent,
             now,
             user: String::new(),
+            kbd_lang: String::new(),
             apps: vec![],
             wins: vec![],
             owner: Default::default(),

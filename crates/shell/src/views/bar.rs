@@ -382,6 +382,11 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.sized(&smooth_core::i18n::percent(b.percent), "88%", 12.5, 400, c.dim);
                 }
             });
+            if st.cfg.bar.show_kbd_lang && !st.kbd_lang.is_empty() {
+                chunk(f, tr("Keyboard language"), st.kbd_lang.clone(), Act::NextKeyboard, &mut |f| {
+                    f.sized(&st.kbd_lang, "ENG", 12.0, 600, c.text);
+                });
+            }
             let now = smooth_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now));
             chunk(f, tr("Home"), now, Act::Toggle(What::Home), &mut |f| {
                 f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);

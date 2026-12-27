@@ -241,6 +241,10 @@ fn rows(l: &mut List, p: Page) {
         Page::Bar => {
             l.section(tr("Position"));
             l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top));
+            l.pick(tr("Alignment"), "", picks!(cfg.bar.align, bar.align; tr("Left") => smooth_core::config::AlignBar::Left, tr("Center") => smooth_core::config::AlignBar::Center, tr("Right") => smooth_core::config::AlignBar::Right));
+            l.toggle(tr("Pin status to right"), "", cfg.bar.pin_status_right, |c| c.bar.pin_status_right ^= true);
+            l.toggle(tr("Lock layout"), "", cfg.bar.lock_layout, |c| c.bar.lock_layout ^= true);
+            l.toggle(tr("Keyboard language"), "", cfg.bar.show_kbd_lang, |c| c.bar.show_kbd_lang ^= true);
             l.toggle(tr("On every screen"), "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
             if cfg.bar.all_screens {
                 l.pick(

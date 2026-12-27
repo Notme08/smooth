@@ -38,17 +38,59 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
         i.w = bar::size(st, sh, *ctx, Island::Apps).0;
     }
-    // At the end of the row, the button for the desktop goes to the corner, where Windows has its own. The rest stays in the middle.
-    let corner = items.pop_if(|i| i.kind == Island::ShowDesktop).map(|i| Placed { kind: i.kind, x: (ctx.w - MARGIN - i.w).floor(), w: i.w });
-    let mut placed = row(&items, ctx.w, GAP);
-    let corner = corner.filter(|c| {
-        let room = placed.last().is_none_or(|p| p.x + p.w + GAP <= c.x);
-        if !room {
-            items.push(Item { kind: c.kind, w: c.w });
-            placed = row(&items, ctx.w, GAP);
+    // At the end of the row, the button for the desktop goes to the corner, where Windows has its own.
+    // When `pin_status_right` is enabled, the right-side utility islands (Status / Tray / Devices / ShowDesktop)
+    // dock neatly against the right edge while the rest aligns Left / Center / Right.
+    let mut right_dock: Vec<Placed<Island>> = vec![];
+    if st.cfg.bar.pin_status_right {
+        let is_right_util = |k: Island| matches!(k, Island::Status | Island::Tray | Island::Devices | Island::ShowDesktop);
+        let mut right_items = vec![];
+        items.retain(|i| {
+            if is_right_util(i.kind) {
+                right_items.push(*i);
+                false
+            } else {
+                true
+            }
+        });
+        let mut rx = ctx.w - MARGIN;
+        for it in right_items.into_iter().rev() {
+            rx -= it.w;
+            right_dock.push(Placed { kind: it.kind, x: rx.floor(), w: it.w });
+            rx -= GAP;
         }
-        room
-    });
+        right_dock.reverse();
+    } else if let Some(i) = items.pop_if(|i| i.kind == Island::ShowDesktop) {
+        right_dock.push(Placed { kind: i.kind, x: (ctx.w - MARGIN - i.w).floor(), w: i.w });
+    }
+    let align_row = |items: &[Item<Island>], right_limit: f32| -> Vec<Placed<Island>> {
+        let mut p = row(items, ctx.w, GAP);
+        if p.is_empty() {
+            return p;
+        }
+        let total_w = p.last().map_or(0.0, |l| l.x + l.w) - p[0].x;
+        let target_x = match st.cfg.bar.align {
+            smooth_core::config::AlignBar::Center => ((ctx.w - total_w) / 2.0).min(right_limit - total_w).max(MARGIN),
+            smooth_core::config::AlignBar::Left => MARGIN,
+            smooth_core::config::AlignBar::Right => (right_limit - total_w).max(MARGIN),
+        };
+        let dx = (target_x - p[0].x).floor();
+        if dx != 0.0 {
+            for x in &mut p {
+                x.x += dx;
+            }
+        }
+        p
+    };
+    let right_limit = right_dock.first().map_or(ctx.w - MARGIN, |r| r.x - GAP);
+    let mut placed = align_row(&items, right_limit);
+    let fits_dock = right_dock.first().is_none_or(|c| placed.last().is_none_or(|p| p.x + p.w + GAP <= c.x));
+    if !fits_dock {
+        for r in right_dock.drain(..) {
+            items.push(Item { kind: r.kind, w: r.w });
+        }
+        placed = align_row(&items, ctx.w - MARGIN);
+    }
     if let Some((i, s)) = grown {
         // A panel stays over its island, and one from the side opens away from the pill.
         let at = order.iter().position(|o| *o == i).unwrap_or(mid);
@@ -57,10 +99,13 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
             Ordering::Equal => 0.5,
             Ordering::Greater => 0.0,
         };
-        placed = grow(&placed, i, s.0, hold, ctx.w, GAP, MARGIN);
+        let mut all = placed;
+        all.extend(right_dock.drain(..));
+        placed = grow(&all, i, s.0, hold, ctx.w, GAP, MARGIN);
+    } else {
+        let last_right = placed.last().map(|p| p.x + p.w + GAP);
+        placed.extend(right_dock.into_iter().filter(|c| last_right.is_none_or(|r| r <= c.x)));
     }
-    // Like everything next to a panel, it leaves when there is no room for both.
-    placed.extend(corner.filter(|c| placed.last().is_none_or(|p| p.x + p.w + GAP <= c.x)));
     let bottom = st.cfg.bar.edge == Edge::Bottom;
     let line = if bottom { ctx.h - MARGIN - bar::PILL_H / 2.0 } else { MARGIN + bar::PILL_H / 2.0 };
     let place = |p: Placed<Island>| {
