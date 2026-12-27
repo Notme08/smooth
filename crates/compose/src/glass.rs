@@ -30,8 +30,10 @@ pub fn span(d: Duration) -> TimeSpan {
 /// How the glass is made; shared by all pieces on one screen.
 #[derive(Clone)]
 pub enum Backdrop {
-    /// What is behind the window, blurred live by the compositor.
+    /// What is behind the window, blurred live by the compositor (Windows 11).
     Live,
+    /// A live-updated blurred surface placed at the origin of the overlay (Windows 10 DXGI).
+    LiveSurface(CompositionBrush),
     /// The wallpaper, blurred once. Placed at the origin of the overlay.
     Wallpaper(CompositionBrush),
     Solid,
@@ -216,22 +218,32 @@ impl Glass {
                     self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?;
                 }
             }
-            Backdrop::Wallpaper(b) => self.backdrop.SetBrush(b)?,
+            Backdrop::LiveSurface(b) | Backdrop::Wallpaper(b) => self.backdrop.SetBrush(b)?,
             Backdrop::Solid => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
         }
         if let Some(f) = &*self.frost.borrow() {
-            let live = matches!(s.backdrop, Backdrop::Live);
+            let live = matches!(s.backdrop, Backdrop::Live | Backdrop::LiveSurface(_));
             if live {
-                let src = CompositionEffectSourceParameter::Create(h!("below"))?;
-                let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, s.shadow_reach * 0.6))?.CreateBrush()?;
-                brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
-                f.SetBrush(&brush)?;
+                let frost = (|| -> Result<CompositionEffectBrush> {
+                    let src = CompositionEffectSourceParameter::Create(h!("below"))?;
+                    let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, s.shadow_reach * 0.6))?.CreateBrush()?;
+                    brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
+                    Ok(brush)
+                })();
+                match frost {
+                    Ok(brush) => {
+                        f.SetBrush(&brush)?;
+                        f.SetIsVisible(true)?;
+                    }
+                    Err(_) => f.SetIsVisible(false)?,
+                }
+            } else {
+                f.SetIsVisible(false)?;
             }
-            f.SetIsVisible(live)?;
         }
-        // The wallpaper is drawn as if the sprite were the whole screen.
+        // The wallpaper and DXGI live surface are drawn as if the sprite were the whole screen.
         let expr = |e: &HSTRING| self.expr(e);
-        if let Backdrop::Wallpaper(_) = s.backdrop {
+        if matches!(s.backdrop, Backdrop::Wallpaper(_) | Backdrop::LiveSurface(_)) {
             self.backdrop.StopAnimation(h!("Offset"))?;
             self.backdrop.StopAnimation(h!("Size"))?;
             self.backdrop.SetOffset(Vector3::default())?;

@@ -1088,6 +1088,7 @@ impl App {
                 self.choose(if back { -1 } else { 1 });
             }
             Key::Native(k, shift) => self.native(VIRTUAL_KEY(k), shift),
+            Key::Snip(replay) => self.pause_capture_for_snip(Duration::from_secs(12), replay),
             Key::SwitchKey(k) => self.switch_key(VIRTUAL_KEY(k)),
             Key::SwitchDone => {
                 let to = self.st.switch.get(self.st.selected).copied();
@@ -1100,10 +1101,15 @@ impl App {
     }
     /// What Windows does with Win and a letter. Only asked for when Windows did not get to see the keys.
     fn native(&mut self, k: VIRTUAL_KEY, shift: bool) {
+        let mut delay = false;
         let program = match k {
             VK_L => return util::session::lock(),
             VK_UP | VK_DOWN => return wins::resize(wins::foreground(), k == VK_UP),
-            VK_S if shift => "ms-screenclip:",
+            VK_S if shift => {
+                self.pause_capture_for_snip(Duration::from_secs(12), false);
+                delay = !util::win11();
+                "ms-screenclip:"
+            }
             VK_G => "ms-gamebar:",
             VK_I => "ms-settings:",
             VK_P => "DisplaySwitch.exe",
@@ -1119,6 +1125,9 @@ impl App {
         };
         self.close(false);
         util::thread("open", move || {
+            if delay {
+                std::thread::sleep(Duration::from_millis(60));
+            }
             util::run(program, "", false);
         });
     }

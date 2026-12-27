@@ -2,7 +2,7 @@
 //! what the change touched. Between events it sleeps.
 use crate::icons::FACE;
 use crate::jobs::{self, Link, Loader, Msg, StatsAsk};
-use crate::overlay::{in_the_middle, Overlay, Panel, Scene, Shown, Side, Slot};
+use crate::overlay::{in_the_middle, GlassMode, Overlay, Panel, Scene, Shown, Side, Slot};
 use crate::state::*;
 use crate::surface::{Place, Poke, LEAP};
 use crate::update::Answer;
@@ -23,7 +23,7 @@ use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
 use smooth_platform as os;
 use smooth_platform::{audio, keys, media, net, notify, power, taskbar, tray, util, wins};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -86,6 +86,8 @@ pub enum Tick {
     TrayMenu,
     /// Re-assert topmost z-order after Explorer raises the desktop (Show Desktop).
     Raise,
+    /// Re-enable DXGI live glass capture and exclusion after a screenshot completes.
+    ResumeCapture,
 }
 
 struct TrayMenu {
@@ -170,6 +172,10 @@ pub struct App {
     pub unsaved: Unsaved,
     lister: wins::Lister,
     walls: HashMap<isize, Rc<Bitmap>>,
+    capturer: Option<os::capture::Capturer>,
+    live_failed: HashSet<isize>,
+    live_targets: Vec<os::capture::Target>,
+    capture_paused_until: Option<Instant>,
     /// How full each limit was at the last look: account, limit, length.
     used_up: HashMap<(String, String, i64), f32>,
     /// When T3 Code last wrote something.
@@ -293,6 +299,10 @@ impl App {
             unsaved: Unsaved::default(),
             lister: wins::Lister::default(),
             walls: HashMap::new(),
+            capturer: None,
+            live_failed: HashSet::new(),
+            live_targets: vec![],
+            capture_paused_until: None,
             used_up: HashMap::new(),
             agents_at: None,
             hover: None,
@@ -490,6 +500,7 @@ impl App {
 
     /// Start and stop whatever costs something, depending on what is on show.
     fn demand(&mut self) {
+        self.sync_live_capture();
         let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
         let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
             Some(What::Widget(i)) => Some(*i),
@@ -725,6 +736,10 @@ impl App {
             }
             Tick::TrayMenu => self.tray_foreground(true),
             Tick::Raise => self.raise_bar(),
+            Tick::ResumeCapture => {
+                self.capture_paused_until = None;
+                self.sync_live_capture();
+            }
         }
     }
 
@@ -801,6 +816,7 @@ impl App {
             }
             Ev::Display => self.after(Tick::Display, 400),
             Ev::Resumed => {
+                self.reset_live_capture();
                 self.after(Tick::Display, 800);
                 self.after(Tick::Minute, 0);
                 for t in [Tick::Weather, Tick::Calendars, Tick::Github] {
@@ -814,6 +830,7 @@ impl App {
             Ev::Visible(on) => {
                 self.screen_time();
                 self.visible = on;
+                self.sync_live_capture();
                 self.dirty |= topic::CLOCK;
             }
             Ev::Power => {
@@ -1047,7 +1064,12 @@ impl App {
                 }
                 self.dirty |= topic::STATS;
             }
-            Msg::Copied(c) => self.copied(c),
+            Msg::Copied(c) => {
+                if self.capture_paused_until.is_some() && c.picture.as_ref().is_some_and(|p| p.shot) {
+                    self.later(Tick::ResumeCapture, 400);
+                }
+                self.copied(c);
+            }
             Msg::Dragged => self.drag_on(),
             Msg::Taken(yes) => self.taken(yes),
             Msg::Icon(k, p) => {
@@ -1190,6 +1212,31 @@ impl App {
                 }
                 self.dirty |= topic::WALL;
             }
+            Msg::LiveBackdrop(event) => match event {
+                os::capture::Event::Frame => {
+                    let frames = self.capturer.as_ref().map(|c| c.take_frames()).unwrap_or_default();
+                    let mut failed = false;
+                    for (id, px) in frames {
+                        if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == id) {
+                            failed |= s.update_live_backdrop(&px).is_err();
+                        }
+                    }
+                    if failed && self.gfx.recover() {
+                        for s in &mut self.screens {
+                            s.recover_thumbs();
+                        }
+                        self.restyle();
+                        for s in &mut self.screens {
+                            let _ = s.refresh(&self.st, self.motion, &self.shown, topic::ALL);
+                        }
+                    }
+                }
+                os::capture::Event::Fallback(monitor) => {
+                    if self.live_failed.insert(monitor) {
+                        self.restyle();
+                    }
+                }
+            },
             Msg::Wallpapers(v) => {
                 st.wallpapers = v;
                 self.dirty |= topic::WALL;
@@ -1237,13 +1284,85 @@ impl App {
     fn wallpaper_glass(&self) -> bool {
         self.st.cfg.look.glass == Glass::Wallpaper || (self.st.cfg.look.glass == Glass::Live && !util::win11())
     }
+    fn win10_live_glass(&self) -> bool {
+        !util::win11() && !self.solid() && self.st.cfg.look.glass == Glass::Live
+    }
+    fn reset_live_capture(&mut self) {
+        self.live_failed.clear();
+        if let Some(c) = &self.capturer {
+            c.reset_failed();
+        }
+    }
+    pub fn pause_capture_for_snip(&mut self, dur: Duration, replay_prtsc: bool) {
+        self.capture_paused_until = Some(Instant::now() + dur);
+        self.sync_live_capture();
+        self.later(Tick::ResumeCapture, dur.as_millis() as u64);
+        if replay_prtsc {
+            util::thread("prtsc", || {
+                std::thread::sleep(Duration::from_millis(60));
+                keys::replay_print_screen();
+            });
+        }
+    }
+    fn sync_live_capture(&mut self) {
+        if util::win11() {
+            return;
+        }
+        let want = self.win10_live_glass();
+        let snip_paused = self.capture_paused_until.is_some_and(|t| Instant::now() < t);
+        let mut targets = vec![];
+        let mut newly_failed = false;
+        let mut any_excluded = false;
+        for s in &mut self.screens {
+            let id = s.m.id;
+            let want_exclude = want && !snip_paused && !self.live_failed.contains(&id);
+            if want_exclude {
+                if !s.set_exclude_from_capture(true) {
+                    if self.live_failed.insert(id) {
+                        newly_failed = true;
+                    }
+                    continue;
+                }
+                if capture_active(want, self.visible, self.game, s.side, self.covered.contains(&id), false) {
+                    targets.push(os::capture::Target { monitor: id, x: s.m.x, y: s.m.y, w: s.m.w, h: s.m.h });
+                }
+            } else {
+                s.set_exclude_from_capture(false);
+            }
+            any_excluded |= s.excluded();
+        }
+        keys::LIVE_EXCLUDE.store(any_excluded, Relaxed);
+        if !targets.is_empty() && self.capturer.is_none() {
+            self.capturer = Some(os::capture::Capturer::start(self.link.post(Msg::LiveBackdrop)));
+        }
+        if targets != self.live_targets {
+            self.live_targets.clone_from(&targets);
+            if let Some(c) = &self.capturer {
+                c.set_targets(targets);
+            }
+        }
+        if newly_failed {
+            self.restyle();
+        }
+    }
     pub fn restyle(&mut self) {
         let solid = self.solid();
+        let win10_live = self.win10_live_glass();
         let use_wall = self.wallpaper_glass();
         for s in &mut self.screens {
-            let wall = self.walls.get(&s.m.id).filter(|_| use_wall);
-            let _ = s.restyle(&self.st, self.motion, solid, wall);
+            let id = s.m.id;
+            let mode = if solid {
+                GlassMode::Solid
+            } else if win10_live && !self.live_failed.contains(&id) {
+                GlassMode::LiveSurface(self.walls.get(&id))
+            } else if use_wall {
+                GlassMode::Wallpaper(self.walls.get(&id))
+            } else {
+                GlassMode::Live
+            };
+            let _ = s.restyle(&self.st, self.motion, mode);
         }
+        self.sync_live_capture();
         self.dirty = topic::ALL;
     }
     pub fn wallpaper(&self) {
@@ -1307,6 +1426,11 @@ impl App {
     pub fn start_over(&mut self) {
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
         self.grab = crate::input::Grab::None;
+        self.live_targets.clear();
+        if let Some(c) = &self.capturer {
+            c.set_targets(vec![]);
+        }
+        self.reset_live_capture();
         self.gfx.recover();
         if self.build().is_ok() {
             if self.failed >= GIVE_BACK {
@@ -1350,7 +1474,7 @@ impl App {
         let clips = g.clips_key && self.st.cfg.feeds.clipboard;
         keys::CLIPS.store(on && clips, Relaxed);
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
-        if win_only || alt_tab || on && (g.win_key || g.media_keys || clips) {
+        if win_only || alt_tab || on && (g.win_key || g.media_keys || clips) || !self.run.trial && self.win10_live_glass() {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -1531,9 +1655,10 @@ impl App {
     }
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
+        let snip_paused = self.capture_paused_until.is_some_and(|t| Instant::now() < t);
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
-            let full = self.covered.contains(&id) || self.game && self.covered.is_empty();
+            let full = !snip_paused && (self.covered.contains(&id) || self.game && self.covered.is_empty());
             self.screens[n].keep_off(&self.st, full);
             let s = &self.screens[n];
             let away = full || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
@@ -1566,6 +1691,7 @@ impl App {
                 self.after(Tick::Look, 400);
             }
         }
+        self.sync_live_capture();
     }
     /// Has the pill something to say that is worth coming out for? Over a video only the volume is.
     fn news(&self, full: bool) -> bool {
@@ -2154,6 +2280,9 @@ impl App {
             }
             self.look();
             if was.look.glass != now.look.glass {
+                if now.look.glass == Glass::Live {
+                    self.reset_live_capture();
+                }
                 self.wallpaper();
             }
             self.after(Tick::Restyle, 25);
@@ -2252,8 +2381,10 @@ impl App {
         self.screen_time();
         self.save();
         audio::stop_listening();
+        keys::LIVE_EXCLUDE.store(false, Relaxed);
         keys::stop();
         tray::stop();
+        self.capturer = None;
         self.screens.clear();
         if !self.run.trial {
             taskbar::give_back(Duration::from_secs(2));
@@ -2295,9 +2426,26 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
     (listening && playing).then_some(incoming)
 }
 
+fn capture_active(win10_live: bool, visible: bool, game: bool, side: Side, covered: bool, failed: bool) -> bool {
+    win10_live && visible && !game && side != Side::Gone && !covered && !failed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_active_respects_visibility_game_and_fallback_state() {
+        assert!(capture_active(true, true, false, Side::Here, false, false));
+        assert!(capture_active(true, true, false, Side::Pill, false, false));
+        assert!(capture_active(true, true, false, Side::Panel, false, false));
+        assert!(!capture_active(false, true, false, Side::Here, false, false));
+        assert!(!capture_active(true, false, false, Side::Here, false, false));
+        assert!(!capture_active(true, true, true, Side::Here, false, false));
+        assert!(!capture_active(true, true, false, Side::Gone, false, false));
+        assert!(!capture_active(true, true, false, Side::Here, true, false));
+        assert!(!capture_active(true, true, false, Side::Here, false, true));
+    }
 
     #[test]
     fn step_aside_survives_native_start_menu_until_focus_leaves() {

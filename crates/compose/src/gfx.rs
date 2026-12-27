@@ -174,6 +174,52 @@ impl Layer {
             Ok(())
         }
     }
+    /// Upload premultiplied BGRA pixels directly, reusing and stretching the surface.
+    pub fn paint_bgra(&self, w: u32, h: u32, bgra: &[u8]) -> Result<()> {
+        if w == 0 || h == 0 || bgra.len() != (w as usize).saturating_mul(h as usize).saturating_mul(4) {
+            return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+        }
+        let px = (w as i32, h as i32);
+        unsafe {
+            let mut slot = self.surface.borrow_mut();
+            if slot.is_none() {
+                let s = self.gfx.surfaces.CreateDrawingSurface(Size { Width: w as f32, Height: h as f32 }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)?;
+                self.brush.SetSurface(&s)?;
+                self.brush.SetStretch(CompositionStretch::Fill)?;
+                self.brush.SetHorizontalAlignmentRatio(0.0)?;
+                self.brush.SetVerticalAlignmentRatio(0.0)?;
+                self.visual.SetBrush(&self.brush)?;
+                *slot = Some(s);
+                self.size.set(px);
+            }
+            let interop: ICompositionDrawingSurfaceInterop = slot.as_ref().unwrap().cast()?;
+            if self.size.get() != px {
+                interop.Resize(windows::Win32::Foundation::SIZE { cx: px.0, cy: px.1 })?;
+                self.brush.SetSurface(slot.as_ref().unwrap())?;
+                self.brush.SetStretch(CompositionStretch::Fill)?;
+                self.size.set(px);
+            }
+            self.visual.SetSize(Vector2 { X: w as f32, Y: h as f32 })?;
+            let mut at = POINT::default();
+            let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut at)?;
+            dc.SetDpi(96.0, 96.0);
+            let base = Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: at.x as f32, M32: at.y as f32 };
+            dc.SetTransform(&base);
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let bmp = dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(bgra.as_ptr() as _), w * 4, &props)?;
+            dc.Clear(None);
+            let dst = D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 };
+            dc.DrawBitmap(&bmp, Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+            interop.EndDraw()?;
+            self.painted.set(self.gfx.generation());
+            Ok(())
+        }
+    }
     /// Pixels that scale with the visual, for things that get magnified.
     pub fn stretch(&self) -> Result<()> {
         self.brush.SetStretch(CompositionStretch::Fill)

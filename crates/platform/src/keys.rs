@@ -35,6 +35,8 @@ pub enum Key {
     Mute,
     /// A shortcut that belongs to Windows, but Windows did not get to see it. With Shift?
     Native(u16, bool),
+    /// Screenshot hotkey pressed; `true` replays Print Screen after clearing capture exclusion.
+    Snip(bool),
 }
 
 /// Handle standalone Win while leaving Win combinations to Windows.
@@ -44,6 +46,8 @@ pub static ALT_TAB: AtomicBool = AtomicBool::new(false);
 pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(false);
 pub static NOTES: AtomicBool = AtomicBool::new(false);
+/// True while Smooth windows are excluded from screen capture for Windows 10 live glass.
+pub static LIVE_EXCLUDE: AtomicBool = AtomicBool::new(false);
 /// Set by the shell while the window switcher is open.
 pub static SWITCHING: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
@@ -333,6 +337,12 @@ pub fn paste() {
         SendInput(&[press(VK_CONTROL, false), press(VK_V, false), press(VK_V, true), press(VK_CONTROL, true)], size_of::<INPUT>() as i32);
     }
 }
+/// Replay Print Screen so Windows captures Smooth after capture exclusion is cleared.
+pub fn replay_print_screen() {
+    unsafe {
+        SendInput(&[press(VK_SNAPSHOT, false), press(VK_SNAPSHOT, true)], size_of::<INPUT>() as i32);
+    }
+}
 /// Is something held down that would turn Ctrl+V into something else, or Enter, which would repeat?
 pub fn busy() -> bool {
     [VK_LWIN, VK_RWIN, VK_SHIFT, VK_CONTROL, VK_MENU, VK_RETURN, VK_V].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
@@ -359,10 +369,27 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let v = STATE.with_borrow_mut(|(m, post)| {
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
                     let v = VIRTUAL_KEY(k.vkCode as u16);
-                    if v == VK_SNAPSHOT || down && v == VK_S && held(VK_SHIFT) && (held(VK_LWIN) || held(VK_RWIN)) {
+                    let mut swallow_snip = false;
+                    if v == VK_SNAPSHOT {
                         SNIP.store(GetTickCount64(), Relaxed);
+                        if down && LIVE_EXCLUDE.load(Relaxed) {
+                            if let Some(p) = post.as_ref() {
+                                p(Key::Snip(true));
+                                swallow_snip = true;
+                            }
+                        }
+                    } else if down && v == VK_S && held(VK_SHIFT) && (held(VK_LWIN) || held(VK_RWIN)) {
+                        SNIP.store(GetTickCount64(), Relaxed);
+                        if LIVE_EXCLUDE.load(Relaxed) {
+                            if let Some(p) = post.as_ref() {
+                                p(Key::Snip(false));
+                            }
+                        }
                     }
                     m.agree(k.vkCode as u16, Held { win: held(VK_LWIN) || held(VK_RWIN), alt: held(VK_MENU), shift: held(VK_SHIFT), ctrl: held(VK_CONTROL) }, k.time);
+                    if swallow_snip {
+                        return Verdict { swallow: true, ..Default::default() };
+                    }
                     if on.switching && !m.alt && !held(VK_MENU) {
                         // Alt was released where we could not see it.
                         SWITCHING.store(false, Relaxed);

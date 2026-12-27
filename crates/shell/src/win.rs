@@ -372,6 +372,11 @@ pub fn raise(h: isize) {
         let _ = SetWindowPos(hwnd(h), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 }
+/// Exclude a window from screen capture (DXGI Desktop Duplication) to prevent feedback loops.
+/// Requires Windows 10 2004+ (build 19041) for `WDA_EXCLUDEFROMCAPTURE`.
+pub fn exclude_from_capture(h: isize, on: bool) -> bool {
+    unsafe { SetWindowDisplayAffinity(hwnd(h), if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }).is_ok() }
+}
 pub fn destroy(h: isize) {
     unsafe {
         let _ = DestroyWindow(hwnd(h));

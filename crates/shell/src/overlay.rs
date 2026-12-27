@@ -128,6 +128,14 @@ pub enum Slot {
     Bar(Island),
 }
 
+/// How glass on an overlay gets its backdrop pixels.
+pub enum GlassMode<'a> {
+    Solid,
+    Live,
+    Wallpaper(Option<&'a Rc<Bitmap>>),
+    LiveSurface(Option<&'a Rc<Bitmap>>),
+}
+
 pub struct Overlay {
     pub m: Monitor,
     pub scale: f32,
@@ -143,6 +151,8 @@ pub struct Overlay {
     touch: Touch,
     style: GlassStyle,
     wall: Option<Layer>,
+    wall_live: bool,
+    excluded: bool,
     lens: Lens,
     thumbs: Thumbs,
     thumbs_at: Option<Instant>,
@@ -212,6 +222,8 @@ impl Overlay {
             touch,
             style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st))?,
             wall: None,
+            wall_live: false,
+            excluded: false,
             lens: Lens::new(gfx)?,
             thumbs: Thumbs::new(show),
             thumbs_at: None,
@@ -257,19 +269,57 @@ impl Overlay {
         self.point(sx - self.m.x, sy - self.m.y)
     }
 
-    /// Glass made of a blurred picture of the wallpaper; `None` for live blur or a plain colour.
-    pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>) -> Result<()> {
-        let backdrop = match wall {
-            _ if solid => Backdrop::Solid,
-            Some(b) => {
+    /// Update the glass backdrop style for this overlay.
+    pub fn restyle(&mut self, st: &State, motion: Motion, mode: GlassMode<'_>) -> Result<()> {
+        let backdrop = match mode {
+            GlassMode::Solid => {
+                self.wall = None;
+                self.wall_live = false;
+                Backdrop::Solid
+            }
+            GlassMode::Live => {
+                self.wall = None;
+                self.wall_live = false;
+                Backdrop::Live
+            }
+            GlassMode::Wallpaper(Some(b)) => {
                 let l = self.gfx.layer()?;
-                l.paint(b.w as f32, b.h as f32, 1.0, |p| p.image(b, p.area(), 0.0, 1.0))?;
+                l.paint_bgra(b.w, b.h, &b.bgra)?;
                 l.stretch()?;
                 let brush = l.brush().cast()?;
                 self.wall = Some(l);
+                self.wall_live = false;
                 Backdrop::Wallpaper(brush)
             }
-            None => Backdrop::Live,
+            GlassMode::Wallpaper(None) => {
+                self.wall = None;
+                self.wall_live = false;
+                Backdrop::Solid
+            }
+            GlassMode::LiveSurface(initial) => {
+                let reuse = self.wall_live && self.wall.as_ref().is_some_and(|l| !l.stale());
+                if !reuse {
+                    let (dw, dh) = smooth_platform::capture::scaled_dims(self.m.w.max(1) as u32, self.m.h.max(1) as u32);
+                    let l = match self.wall.take().filter(|l| !l.stale()) {
+                        Some(l) => l,
+                        None => self.gfx.layer()?,
+                    };
+                    match initial {
+                        Some(b) => l.paint(dw as f32, dh as f32, 1.0, |p| p.image(b, p.area(), 0.0, 1.0))?,
+                        None => {
+                            let c = st.pal.solid;
+                            let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            let buf = [q(c.b), q(c.g), q(c.r), 255].repeat((dw * dh) as usize);
+                            l.paint_bgra(dw, dh, &buf)?;
+                        }
+                    }
+                    l.stretch()?;
+                    self.wall = Some(l);
+                    self.wall_live = false;
+                }
+                let brush = self.wall.as_ref().unwrap().brush().cast()?;
+                Backdrop::LiveSurface(brush)
+            }
         };
         self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st))?;
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
@@ -278,6 +328,33 @@ impl Overlay {
         }
         self.target = None;
         Ok(())
+    }
+
+    /// Push a freshly captured blurred frame into the live backdrop layer.
+    pub fn update_live_backdrop(&mut self, px: &smooth_platform::image::Pixels) -> Result<bool> {
+        if !matches!(self.style.backdrop, Backdrop::LiveSurface(_)) {
+            return Ok(false);
+        }
+        let Some(l) = &self.wall else { return Ok(false) };
+        l.paint_bgra(px.w, px.h, &px.bgra)?;
+        self.wall_live = true;
+        Ok(true)
+    }
+
+    pub fn excluded(&self) -> bool {
+        self.excluded
+    }
+
+    /// Exclude or include this overlay's display window in screen capture.
+    pub fn set_exclude_from_capture(&mut self, on: bool) -> bool {
+        if self.excluded == on {
+            return true;
+        }
+        let ok = win::exclude_from_capture(self.show, on);
+        if ok {
+            self.excluded = on;
+        }
+        ok
     }
 
     /// Keep maximised windows off the bar.
