@@ -566,3 +566,5 @@ Right = Right
 Pin status to right = Pin status to right
 Lock layout = Lock layout
 Keyboard language = Keyboard language
+Reads your limits from the Antigravity CLI = Limitlerinizi Antigravity CLI üzerinden okur
+Install the Antigravity CLI (agy) to read your limits = Limitlerinizi okumak için Antigravity CLI (agy) kurun

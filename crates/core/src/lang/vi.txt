@@ -567,3 +567,5 @@ Right = Phải
 Pin status to right = Ghim đồng hồ sang phải
 Lock layout = Khóa bố cục
 Keyboard language = Ngôn ngữ bàn phím
+Reads your limits from the Antigravity CLI = Đọc hạn mức từ Antigravity CLI
+Install the Antigravity CLI (agy) to read your limits = Cài Antigravity CLI (agy) để đọc hạn mức

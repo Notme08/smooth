@@ -563,3 +563,5 @@ Right = Do prawej
 Pin status to right = Przypnij zegar po prawej
 Lock layout = Zablokuj układ
 Keyboard language = Język klawiatury
+Reads your limits from the Antigravity CLI = Odczytuje limity z Antigravity CLI
+Install the Antigravity CLI (agy) to read your limits = Zainstaluj Antigravity CLI (agy), aby odczytywać limity

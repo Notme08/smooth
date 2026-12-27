@@ -564,3 +564,5 @@ Right = Right
 Pin status to right = Pin status to right
 Lock layout = Lock layout
 Keyboard language = Keyboard language
+Reads your limits from the Antigravity CLI = Az Antigravity CLI-ből olvassa a limiteket
+Install the Antigravity CLI (agy) to read your limits = Telepítsd az Antigravity CLI-t (agy) a limitek olvasásához

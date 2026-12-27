@@ -388,8 +388,100 @@ pub struct Found {
     pub t3: Option<usize>,
     /// The Claude app writes its limits down here.
     pub claude: bool,
+    /// The Antigravity CLI (`agy`) is installed on this PC.
+    pub antigravity: bool,
     /// Accounts in each source of one's own.
     pub own: Vec<usize>,
+}
+
+/// Where we cache the last reading from `agy usage --json`.
+pub fn antigravity_file() -> PathBuf {
+    data_dir().join("antigravity.json")
+}
+fn agy_exe() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("LOCALAPPDATA") {
+        let p = PathBuf::from(d).join("agy").join("bin").join("agy.exe");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join("agy.exe")).find(|p| p.is_file())
+}
+
+static AGY_LAST_CFG: Mutex<Option<smooth_core::config::Ai>> = Mutex::new(None);
+static AGY_STATE: Mutex<Option<(Instant, Option<Plan>)>> = Mutex::new(None);
+static AGY_BUSY: AtomicBool = AtomicBool::new(false);
+const AGY_TTL: Duration = Duration::from_secs(300);
+
+fn antigravity_cached() -> Option<Plan> {
+    if let Some((_, Some(plan))) = AGY_STATE.lock().unwrap().as_ref() {
+        return Some(plan.clone());
+    }
+    let f = antigravity_file();
+    let text = std::fs::read_to_string(&f).ok()?;
+    usage::antigravity(&text, age(&f)?)
+}
+
+fn run_agy(exe: &std::path::Path) -> Option<Plan> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let tmp = dir.join("antigravity.tmp");
+    let file = std::fs::File::create(&tmp).ok()?;
+    let mut child = Command::new(exe).args(["usage", "--json"]).stdin(Stdio::null()).stdout(Stdio::from(file)).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW).spawn().ok()?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() < Duration::from_secs(60) => std::thread::sleep(Duration::from_millis(200)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let text = std::fs::read_to_string(&tmp).ok();
+    let _ = std::fs::remove_file(&tmp);
+    if !status.is_some_and(|s| s.success()) {
+        return None;
+    }
+    let text = text?;
+    let plan = usage::antigravity(&text, os::util::now())?;
+    let _ = smooth_core::store::write_atomic(&antigravity_file(), text.as_bytes());
+    Some(plan)
+}
+
+fn refresh_antigravity(exe: PathBuf, link: Link) {
+    if AGY_STATE.lock().unwrap().as_ref().is_some_and(|(at, _)| at.elapsed() < AGY_TTL) {
+        return;
+    }
+    if AGY_BUSY.swap(true, SeqCst) {
+        return;
+    }
+    thread("antigravity", move || {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                AGY_BUSY.store(false, SeqCst);
+            }
+        }
+        let reset = Reset;
+        let plan = run_agy(&exe);
+        {
+            let mut state = AGY_STATE.lock().unwrap();
+            let next = plan.or_else(|| state.as_ref().and_then(|(_, old)| old.clone()));
+            *state = Some((Instant::now(), next));
+        }
+        drop(reset);
+        let cfg = AGY_LAST_CFG.lock().unwrap().clone();
+        if let Some(cfg) = cfg.filter(|c| c.antigravity) {
+            limits(&link, &cfg);
+        }
+    });
 }
 
 /// Where T3 Code keeps the state of its providers, one file for each.
@@ -408,11 +500,14 @@ pub fn agents(link: &Link) {
 }
 /// Reads the limits the tools left on this computer, and whatever else the settings name.
 pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
+    *AGY_LAST_CFG.lock().unwrap() = Some(cfg.clone());
     let (link, cfg) = (link.clone(), cfg.clone());
     thread("limits", move || {
         let f = claude_file();
         let app = claude_app_file();
         let claude = app.is_some();
+        let agy = agy_exe();
+        let antigravity = agy.is_some();
         let mut all = vec![];
         if cfg.claude {
             all.extend(std::fs::read_to_string(&f).ok().and_then(|t| usage::claude(&t, age(&f)?)));
@@ -423,12 +518,18 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
         if let Some(home) = &home {
             all.extend(codex(home.join("sessions"), codex_since));
         }
+        if cfg.antigravity {
+            all.extend(antigravity_cached());
+            if let Some(exe) = agy {
+                refresh_antigravity(exe, link.clone());
+            }
+        }
         let files = t3_files();
         let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect();
         // It reads all accounts together, so one that stayed behind was removed there.
         let newest = t3.iter().map(|p| p.seen).max().unwrap_or(0);
         t3.retain(|p| p.seen > newest - 86400);
-        let mut found = Found { codex_since, t3: files.map(|_| t3.len()), claude, own: vec![] };
+        let mut found = Found { codex_since, t3: files.map(|_| t3.len()), claude, antigravity, own: vec![] };
         if cfg.t3 {
             all.extend(t3);
         }
@@ -446,7 +547,8 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
         all.sort_by_key(|p| match p.id.as_str() {
             "claude" => 0,
             "codex" => 1,
-            _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
+            "antigravity" => 2,
+            _ => 3 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
         });
         // A slow custom source may have kept this worker alive across an account switch.
         if home.as_ref().and_then(|p| age(&p.join("auth.json"))) == codex_since {

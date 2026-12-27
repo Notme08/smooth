@@ -223,6 +223,78 @@ pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
     })
 }
 
+fn agy_group(name: &str) -> String {
+    let mut s = name.trim();
+    for suffix in [" Models", " models", " Model", " model"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim_end();
+            break;
+        }
+    }
+    s.replace(" and ", " & ")
+}
+
+fn agy_window_length(win: &str) -> i64 {
+    let w = win.trim().to_ascii_lowercase();
+    match w.as_str() {
+        "5h" | "five_hour" | "5_hour" => 5 * 3600,
+        "weekly" | "week" | "7d" => 7 * DAY,
+        "daily" | "day" | "24h" => DAY,
+        "monthly" | "month" => 30 * DAY,
+        _ => {
+            if let Some(n) = w.strip_suffix('h').and_then(|p| p.parse::<i64>().ok()).filter(|n| *n > 0) {
+                n * 3600
+            } else if let Some(n) = w.strip_suffix('d').and_then(|p| p.parse::<i64>().ok()).filter(|n| *n > 0) {
+                n * DAY
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// Output of `agy usage --json`.
+pub fn antigravity(json: &str, seen: i64) -> Option<Plan> {
+    let v: Value = serde_json::from_str(json.trim()).ok()?;
+    if v.get("status").and_then(Value::as_str).is_some_and(|s| s != "SUCCESS") {
+        return None;
+    }
+    let groups = v.pointer("/command/data/groups").or_else(|| v.pointer("/data/groups")).or_else(|| v.get("groups"))?.as_array()?;
+    let multi = groups.len() > 1;
+    let mut windows = vec![];
+    for g in groups {
+        let gname = agy_group(g.get("name").and_then(Value::as_str).unwrap_or_default());
+        let Some(buckets) = g.get("buckets").and_then(Value::as_array) else { continue };
+        let mut group_windows: Vec<Window> = buckets
+            .iter()
+            .filter_map(|b| {
+                let rem = num(b, &["remaining_fraction", "remainingFraction"])?;
+                let used = ((1.0 - rem.clamp(0.0, 1.0)) * 100.0) as f32;
+                let win_str = b.get("window").and_then(Value::as_str).unwrap_or_default();
+                let length = agy_window_length(win_str);
+                let resets_at = b.get("reset_time").or_else(|| b.get("resets_at")).and_then(moment).unwrap_or(0);
+                let label = if multi && !gname.is_empty() {
+                    if length == 5 * 3600 {
+                        format!("{gname} · 5h")
+                    } else if length == 7 * DAY {
+                        format!("{gname} · Week")
+                    } else if !win_str.is_empty() {
+                        format!("{gname} · {win_str}")
+                    } else {
+                        gname.clone()
+                    }
+                } else {
+                    String::new()
+                };
+                Some(Window { label, used, resets_at, length })
+            })
+            .collect();
+        group_windows.sort_by_key(|w| (w.length == 0, w.length));
+        windows.extend(group_windows);
+    }
+    (!windows.is_empty()).then(|| Plan { id: "antigravity".into(), name: "Antigravity".into(), maker: "Antigravity".into(), windows, seen, spare: 0 })
+}
+
 /// One of the files in which T3 Code keeps what it knows about a provider.
 pub fn t3(json: &str) -> Option<Plan> {
     let v: Value = serde_json::from_str(json).ok()?;
@@ -382,6 +454,31 @@ mod tests {
     const T3: &str = r#"{"displayName":"Work","driver":"cursor","instanceId":"cursor_work","enabled":true,"auth":{"x":1},"usageLimits":{"checkedAt":"1970-01-02T00:00:10.500Z","windows":[
         {"id":"a","kind":"monthly","label":"Other Models","usedPercent":100,"resetsAt":"1970-01-03T01:00:00.000Z","windowDurationMins":44640},
         {"id":"t","kind":"monthly","label":"Overall","usedPercent":66.6,"resetsAt":"1970-01-03T01:00:00.000Z","windowDurationMins":44640}],"resetCredits":{"availableCount":2}}}"#;
+    #[test]
+    fn reads_antigravity() {
+        let payload = r#"{"conversation_id":"","status":"SUCCESS","response":"...","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.28309208154678345,"reset_time":"2026-12-29T04:22:11Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.8996727466583252,"reset_time":"2026-12-27T15:28:37Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.28276175260543823,"reset_time":"2026-12-28T15:59:30Z"},{"id":"3p-5h","window":"5h","remaining_fraction":1}]}]}}}"#;
+        let p = antigravity(payload, 123).unwrap();
+        assert_eq!((p.id.as_str(), p.name.as_str(), p.maker.as_str(), p.seen, p.spare), ("antigravity", "Antigravity", "Antigravity", 123, 0));
+        assert_eq!(p.windows.len(), 4);
+        assert_eq!(
+            p.windows.iter().map(|w| (w.label.as_str(), w.length)).collect::<Vec<_>>(),
+            [("Gemini · 5h", 18000), ("Gemini · Week", 7 * DAY), ("Claude & GPT · 5h", 18000), ("Claude & GPT · Week", 7 * DAY)]
+        );
+        assert!((p.windows[0].used - 10.032725).abs() < 0.01);
+        assert!((p.windows[1].used - 71.69079).abs() < 0.01);
+        assert_eq!(p.windows[2].used, 0.0);
+        assert!((p.windows[3].used - 71.72382).abs() < 0.01);
+        assert!(p.windows[0].resets_at > 0 && p.windows[1].resets_at > 0 && p.windows[3].resets_at > 0);
+        assert_eq!(p.windows[2].resets_at, 0);
+
+        let single = r#"{"status":"SUCCESS","groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.5}]}]}"#;
+        let sp = antigravity(single, 7).unwrap();
+        assert_eq!(sp.windows, [win(50.0, 0, 18000)]);
+
+        for bad in ["", "{}", r#"{"status":"ERROR","groups":[]}"#, r#"{"status":"SUCCESS","command":{"data":{"groups":[]}}}"#, r#"{"status":"SUCCESS","groups":[{"name":"G","buckets":[]}]}"#] {
+            assert_eq!(antigravity(bad, 0), None, "{bad}");
+        }
+    }
     #[test]
     fn reads_t3_code() {
         let p = t3(T3).unwrap();
