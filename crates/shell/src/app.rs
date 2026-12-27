@@ -88,6 +88,8 @@ pub enum Tick {
     Raise,
     /// Re-enable DXGI live glass capture and exclusion after a screenshot completes.
     ResumeCapture,
+    /// Retry DXGI live glass after a transient fallback (e.g. UAC, lock screen, desktop switch).
+    RetryLive,
 }
 
 struct TrayMenu {
@@ -174,6 +176,7 @@ pub struct App {
     walls: HashMap<isize, Rc<Bitmap>>,
     capturer: Option<os::capture::Capturer>,
     live_failed: HashSet<isize>,
+    live_permanent: HashSet<isize>,
     live_targets: Vec<os::capture::Target>,
     capture_paused_until: Option<Instant>,
     /// How full each limit was at the last look: account, limit, length.
@@ -301,6 +304,7 @@ impl App {
             walls: HashMap::new(),
             capturer: None,
             live_failed: HashSet::new(),
+            live_permanent: HashSet::new(),
             live_targets: vec![],
             capture_paused_until: None,
             used_up: HashMap::new(),
@@ -740,6 +744,7 @@ impl App {
                 self.capture_paused_until = None;
                 self.sync_live_capture();
             }
+            Tick::RetryLive => self.retry_live_capture(),
         }
     }
 
@@ -830,7 +835,11 @@ impl App {
             Ev::Visible(on) => {
                 self.screen_time();
                 self.visible = on;
-                self.sync_live_capture();
+                if on && self.live_failed.iter().any(|id| !self.live_permanent.contains(id)) {
+                    self.retry_live_capture();
+                } else {
+                    self.sync_live_capture();
+                }
                 self.dirty |= topic::CLOCK;
             }
             Ev::Power => {
@@ -1231,9 +1240,15 @@ impl App {
                         }
                     }
                 }
-                os::capture::Event::Fallback(monitor) => {
+                os::capture::Event::Fallback(monitor, permanent) => {
+                    if permanent {
+                        self.live_permanent.insert(monitor);
+                    }
                     if self.live_failed.insert(monitor) {
                         self.restyle();
+                    }
+                    if !permanent && self.win10_live_glass() && !self.timers.iter().any(|x| x.0 == Tick::RetryLive) {
+                        self.after(Tick::RetryLive, 4_000);
                     }
                 }
             },
@@ -1289,8 +1304,23 @@ impl App {
     }
     fn reset_live_capture(&mut self) {
         self.live_failed.clear();
+        self.live_permanent.clear();
+        self.cancel(Tick::RetryLive);
         if let Some(c) = &self.capturer {
             c.reset_failed();
+        }
+    }
+    fn retry_live_capture(&mut self) {
+        if !self.win10_live_glass() || !self.visible || self.game {
+            return;
+        }
+        let before = self.live_failed.len();
+        self.live_failed.retain(|id| self.live_permanent.contains(id));
+        if self.live_failed.len() != before {
+            if let Some(c) = &self.capturer {
+                c.reset_failed();
+            }
+            self.restyle();
         }
     }
     pub fn pause_capture_for_snip(&mut self, dur: Duration, replay_prtsc: bool) {
@@ -1340,6 +1370,9 @@ impl App {
             if let Some(c) = &self.capturer {
                 c.set_targets(targets);
             }
+        }
+        if want && self.visible && !self.game && self.live_failed.iter().any(|id| !self.live_permanent.contains(id)) && !self.timers.iter().any(|x| x.0 == Tick::RetryLive) {
+            self.after(Tick::RetryLive, 4_000);
         }
         if newly_failed {
             self.restyle();

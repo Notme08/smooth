@@ -37,7 +37,8 @@ pub enum Event {
     /// One or more fresh blurred frames are ready; call `Capturer::take_frames`.
     Frame,
     /// Capture is unavailable on this monitor; fall back to static wallpaper.
-    Fallback(isize),
+    /// The boolean is `true` when the failure is permanent (unsupported output).
+    Fallback(isize, bool),
 }
 
 struct Shared {
@@ -442,7 +443,7 @@ fn handle_failure(monitor: isize, kind: ErrorKind, failed: &mut HashSet<isize>, 
         ErrorKind::Permanent => {
             retries.remove(&monitor);
             if failed.insert(monitor) {
-                post(Event::Fallback(monitor));
+                post(Event::Fallback(monitor, true));
             }
         }
         ErrorKind::Transient => {
@@ -450,7 +451,7 @@ fn handle_failure(monitor: isize, kind: ErrorKind, failed: &mut HashSet<isize>, 
             if count >= MAX_RETRIES {
                 retries.remove(&monitor);
                 if failed.insert(monitor) {
-                    post(Event::Fallback(monitor));
+                    post(Event::Fallback(monitor, false));
                 }
             } else {
                 retries.insert(monitor, (count, Instant::now() + Duration::from_millis(250 * count as u64)));
@@ -515,5 +516,20 @@ mod tests {
         assert_eq!(classify_error(DXGI_ERROR_UNSUPPORTED), ErrorKind::Permanent);
         assert_eq!(classify_error(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE), ErrorKind::Permanent);
         assert_eq!(classify_error(DXGI_ERROR_SESSION_DISCONNECTED), ErrorKind::Permanent);
+    }
+
+    #[test]
+    fn handle_failure_marks_transient_vs_permanent_fallback() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let post: Post<Event> = Arc::new(move |e| captured.lock().unwrap().push(e));
+        let mut failed = HashSet::new();
+        let mut retries = HashMap::new();
+        for _ in 0..MAX_RETRIES {
+            handle_failure(1, ErrorKind::Transient, &mut failed, &mut retries, &post);
+        }
+        assert_eq!(*events.lock().unwrap(), vec![Event::Fallback(1, false)]);
+        handle_failure(2, ErrorKind::Permanent, &mut failed, &mut retries, &post);
+        assert_eq!(*events.lock().unwrap(), vec![Event::Fallback(1, false), Event::Fallback(2, true)]);
     }
 }
