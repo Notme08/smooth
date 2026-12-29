@@ -839,8 +839,15 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 _ => (20.0, 3.0, 0.0),
             };
             let mut all: Vec<_> = on_bar(st).filter(|(p, w)| !w.is_empty() || p.balance.is_some()).map(|(p, w)| (Some(p), w)).collect();
+            let mut merged_maker: Option<&str> = None;
             if cfg.detail == Detail::Rings && !cfg.both {
                 let first: Vec<_> = all.iter().filter_map(|x| x.1.first().cloned()).take(3).collect();
+                let makers: Vec<&str> = all.iter().filter_map(|(p, w)| (!w.is_empty()).then(|| p.map(|p| p.maker.as_str())).flatten()).collect();
+                if let Some(&m) = makers.first() {
+                    if makers.iter().all(|x| *x == m) {
+                        merged_maker = Some(m);
+                    }
+                }
                 all.retain(|x| x.1.is_empty());
                 if !first.is_empty() {
                     all.insert(0, (None, first));
@@ -856,6 +863,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 }
             }
             let edge = (f.h - size) / 2.0;
+            let dark = c.text.luminance() > 0.5;
             for (i, (p, windows)) in all.iter().enumerate() {
                 let ringed = !windows.is_empty();
                 match i {
@@ -867,8 +875,18 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 if ringed || marks {
                     f.add(if ringed { size } else { mark }, |ui, r| {
                         limit_rings(ui, r, windows, (size - width) / 2.0, width, if quiet { c.dim } else { c.accent });
-                        if let Some(p) = p.filter(|_| marks) {
-                            super::marks::draw(ui.p, &p.maker, r.center(mark, mark), c.text);
+                        if let Some(p) = p {
+                            if let Some(key) = crate::icons::ai_key(&p.maker, &p.name, dark) {
+                                let icon_sz = if marks { mark } else if windows.len() > 1 { 10.0 } else { 12.0 };
+                                ui.picture(&IconRef::App(key.into()), r.center(icon_sz, icon_sz));
+                            } else if marks {
+                                super::marks::draw(ui.p, &p.maker, r.center(mark, mark), c.text);
+                            }
+                        } else if let Some(m) = merged_maker {
+                            if let Some(key) = crate::icons::ai_key(m, m, dark) {
+                                let icon_sz = if windows.len() > 1 { 10.0 } else { 12.0 };
+                                ui.picture(&IconRef::App(key.into()), r.center(icon_sz, icon_sz));
+                            }
                         }
                     });
                 }
