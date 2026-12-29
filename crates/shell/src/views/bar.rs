@@ -469,6 +469,10 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 let shown = cfg.shown(v);
                 f.gap(if any { 12.0 } else { 0.0 });
                 any = true;
+                if let Some(key) = crate::icons::ai_key(&p.maker, &p.name, c.text.luminance() > 0.5) {
+                    f.add(16.0, |ui, r| ui.picture(&IconRef::File(key.into()), r.center(16.0, 16.0)));
+                    f.gap(6.0);
+                }
                 f.add(20.0, |ui, r| ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, shown, load_color(&c, v), load_track(&c, v)));
                 f.gap(7.0);
                 if cfg.detail == Detail::Names {
